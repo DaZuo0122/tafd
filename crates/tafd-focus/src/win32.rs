@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use tafd_core::{FocusRule, Result, TafdError, FOCUSED};
 use windows::core::PWSTR;
@@ -9,14 +9,17 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowTextW, GetWindowThreadProcessId,
-    PostThreadMessageW, EVENT_SYSTEM_FOREGROUND, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    DispatchMessageW, GetAncestor, GetForegroundWindow, GetMessageW, GetWindowTextW,
+    GetWindowThreadProcessId, PostThreadMessageW, EVENT_SYSTEM_FOREGROUND,
+    EVENT_SYSTEM_MINIMIZEEND, GA_ROOTOWNER, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
     WM_QUIT, WM_USER,
 };
 
 const WM_REEVALUATE: u32 = WM_USER + 1;
 
 static FOCUS_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+static LAST_RAW_HWND: AtomicIsize = AtomicIsize::new(0);
+static LAST_ROOT_HWND: AtomicIsize = AtomicIsize::new(0);
 static SHARED_RULE: OnceLock<Arc<RwLock<FocusRule>>> = OnceLock::new();
 
 pub struct Win32Focus;
@@ -27,6 +30,23 @@ pub fn notify_rule_updated() {
         unsafe {
             let _ = PostThreadMessageW(tid, WM_REEVALUATE, WPARAM(0), LPARAM(0));
         }
+    }
+}
+
+/// Fast (~50ns) check called from the existing watchdog tick to recover if Windows
+/// skipped a foreground event (e.g. taskbar click restoring a fullscreen WinUI/XAML window).
+#[inline]
+pub fn sync_if_changed() {
+    let tid = FOCUS_THREAD_ID.load(Ordering::Relaxed);
+    if tid == 0 {
+        return;
+    }
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.0 == 0 || fg.0 == LAST_RAW_HWND.load(Ordering::Relaxed) {
+        return;
+    }
+    unsafe {
+        let _ = PostThreadMessageW(tid, WM_REEVALUATE, WPARAM(0), LPARAM(0));
     }
 }
 
@@ -44,9 +64,9 @@ impl crate::FocusBackend for Win32Focus {
         let _ = SHARED_RULE.set(rule);
 
         // Evaluate the current foreground window immediately on startup.
-        evaluate_hwnd(unsafe { GetForegroundWindow() });
+        evaluate_foreground(true, true);
 
-        let hook = unsafe {
+        let fg_hook = unsafe {
             SetWinEventHook(
                 EVENT_SYSTEM_FOREGROUND,
                 EVENT_SYSTEM_FOREGROUND,
@@ -57,10 +77,25 @@ impl crate::FocusBackend for Win32Focus {
                 WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
             )
         };
-        if hook.is_invalid() {
+        if fg_hook.is_invalid() {
             return Err(TafdError::FocusInit(
                 "SetWinEventHook(EVENT_SYSTEM_FOREGROUND) failed".into(),
             ));
+        }
+
+        let min_end_hook = unsafe {
+            SetWinEventHook(
+                EVENT_SYSTEM_MINIMIZEEND,
+                EVENT_SYSTEM_MINIMIZEEND,
+                None,
+                Some(win_event_proc),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            )
+        };
+        if min_end_hook.is_invalid() {
+            log::warn!("SetWinEventHook(EVENT_SYSTEM_MINIMIZEEND) failed; continuing with foreground hook only");
         }
 
         FOCUS_THREAD_ID.store(unsafe { GetCurrentThreadId() }, Ordering::Relaxed);
@@ -76,7 +111,7 @@ impl crate::FocusBackend for Win32Focus {
                 break;
             }
             if msg.message == WM_REEVALUATE {
-                evaluate_hwnd(unsafe { GetForegroundWindow() });
+                evaluate_foreground(true, false);
                 continue;
             }
             unsafe {
@@ -85,8 +120,13 @@ impl crate::FocusBackend for Win32Focus {
         }
 
         FOCUS_THREAD_ID.store(0, Ordering::Relaxed);
+        LAST_RAW_HWND.store(0, Ordering::Relaxed);
+        LAST_ROOT_HWND.store(0, Ordering::Relaxed);
         unsafe {
-            let _ = UnhookWinEvent(hook);
+            let _ = UnhookWinEvent(fg_hook);
+            if !min_end_hook.is_invalid() {
+                let _ = UnhookWinEvent(min_end_hook);
+            }
         }
         log::info!("Windows foreground focus monitor removed");
         Ok(())
@@ -96,27 +136,53 @@ impl crate::FocusBackend for Win32Focus {
 unsafe extern "system" fn win_event_proc(
     _hook: HWINEVENTHOOK,
     _event: u32,
-    hwnd: HWND,
+    _hwnd: HWND,
     _id_object: i32,
     _id_child: i32,
     _event_thread: u32,
     _event_time: u32,
 ) {
-    evaluate_hwnd(hwnd);
+    evaluate_foreground(false, false);
 }
 
-fn evaluate_hwnd(hwnd: HWND) {
+fn evaluate_foreground(force: bool, allow_empty: bool) {
     let Some(rule_lock) = SHARED_RULE.get() else {
         return;
     };
+
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.0 == 0 && !allow_empty {
+        // Skip transient null foreground transitions (e.g. taskbar / Alt-Tab handoff).
+        return;
+    }
+
+    let root = if fg.0 == 0 {
+        HWND(0)
+    } else {
+        let ancestor = unsafe { GetAncestor(fg, GA_ROOTOWNER) };
+        if ancestor.0 != 0 {
+            ancestor
+        } else {
+            fg
+        }
+    };
+
+    if !force && root.0 == LAST_ROOT_HWND.load(Ordering::Relaxed) {
+        LAST_RAW_HWND.store(fg.0, Ordering::Relaxed);
+        return;
+    }
+
+    LAST_RAW_HWND.store(fg.0, Ordering::Relaxed);
+    LAST_ROOT_HWND.store(root.0, Ordering::Relaxed);
+
     let Ok(rule) = rule_lock.read() else {
         return;
     };
 
-    let (process_name, title) = if hwnd.0 == 0 {
+    let (process_name, title) = if root.0 == 0 {
         (String::new(), String::new())
     } else {
-        (query_process_name(hwnd), query_window_title(hwnd))
+        (query_process_name(root), query_window_title(root))
     };
 
     let enabled = rule.should_enable(&process_name, &title);

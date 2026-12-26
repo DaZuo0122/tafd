@@ -39,6 +39,13 @@ pub fn notify_rule_updated() {
     crate::win32::notify_rule_updated();
 }
 
+/// Lightweight safety check to reconcile missed OS foreground events (no-op on non-Windows).
+#[inline]
+pub fn sync_if_changed() {
+    #[cfg(windows)]
+    crate::win32::sync_if_changed();
+}
+
 /// Wake the focus monitor thread for clean shutdown.
 pub fn wake_focus_thread() {
     #[cfg(windows)]

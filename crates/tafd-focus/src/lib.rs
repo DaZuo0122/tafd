@@ -8,4 +8,4 @@ pub mod macos;
 #[cfg(windows)]
 pub mod win32;
 
-pub use backend::{create, notify_rule_updated, wake_focus_thread, FocusBackend};
+pub use backend::{create, notify_rule_updated, sync_if_changed, wake_focus_thread, FocusBackend};

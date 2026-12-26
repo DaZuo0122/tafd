@@ -127,6 +127,11 @@ fn run() -> Result<()> {
             break;
         }
 
+        // Reconcile any missed OS foreground transition (~50ns no-op when unchanged).
+        if config.focus.mode != FocusMode::All {
+            tafd_focus::sync_if_changed();
+        }
+
         // Free any retired sound banks off the real-time audio thread.
         audio.drain_retired();
 
