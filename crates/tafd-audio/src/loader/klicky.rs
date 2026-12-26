@@ -245,3 +245,81 @@ fn decode_audio_file(path: &Path) -> Result<(Vec<f32>, u32, usize)> {
 
     Ok((out, sample_rate, channels))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tafd_core::{FallbackStrategy, PackFormat};
+
+    #[test]
+    fn loads_klicky_pack_slices_and_overrides() {
+        let dir = std::env::temp_dir().join("tafd_klicky_loader_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Write a 200ms 48kHz mono WAV (9600 frames)
+        let sound_path = dir.join("sound.wav");
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::create(&sound_path, spec).unwrap();
+        for i in 0..9600 {
+            let val = if i < 4800 { 8000i16 } else { 16000i16 };
+            writer.write_sample(val).unwrap();
+        }
+        writer.finalize().unwrap();
+
+        let cfg_json = r#"{
+            "key_define_type": "single",
+            "defines": {
+                "KeyA": [0, 50],
+                "Enter": [100, 100]
+            }
+        }"#;
+        std::fs::write(dir.join("config.json"), cfg_json).unwrap();
+
+        let mut overrides = HashMap::new();
+        overrides.insert("Space".into(), "Enter".into());
+
+        let entry = PackEntry {
+            path: dir.clone(),
+            format: PackFormat::Auto,
+            gain: 0.9,
+            key_overrides: overrides,
+        };
+
+        let bank = crate::load_sound_bank(&entry, 48_000, 1).unwrap();
+        let mut rng = 1u64;
+        let mut seq = 0usize;
+        let mut last = usize::MAX;
+
+        let s_a = bank
+            .resolve(Key::KeyA, FallbackStrategy::Random, &mut rng, &mut seq, &mut last)
+            .unwrap();
+        assert_eq!(s_a.offset, 0);
+        assert_eq!(s_a.len, 2400);
+
+        let s_enter = bank
+            .resolve(Key::Enter, FallbackStrategy::Random, &mut rng, &mut seq, &mut last)
+            .unwrap();
+        assert_eq!(s_enter.offset, 4800);
+        assert_eq!(s_enter.len, 4800);
+
+        // Space was overridden to alias Enter
+        let s_space = bank
+            .resolve(Key::Space, FallbackStrategy::Random, &mut rng, &mut seq, &mut last)
+            .unwrap();
+        assert_eq!(s_space, s_enter);
+
+        // Unmapped key falls back to letter pool (KeyA)
+        let s_z = bank
+            .resolve(Key::KeyZ, FallbackStrategy::Random, &mut rng, &mut seq, &mut last)
+            .unwrap();
+        assert_eq!(s_z, s_a);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
