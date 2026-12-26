@@ -5,7 +5,7 @@ use std::hint::black_box;
 use std::sync::Arc;
 use std::time::Instant;
 use tafd_audio::mixer::Mixer as NewMixer;
-use tafd_core::{SampleSlice, SoundBank, KEY_COUNT, MAX_VOICES};
+use tafd_core::{f32_to_i16, SampleSlice, SoundBank, KEY_COUNT, MAX_VOICES};
 
 const BUFFER_SIZE: usize = 128;
 const SAMPLE_RATE: usize = 48_000;
@@ -19,13 +19,14 @@ fn make_sound_bank(count: usize) -> SoundBank {
     for i in 0..count {
         let offset = pcm.len();
         for n in 0..SAMPLE_FRAMES {
-            pcm.push(((n as f32 + i as f32) * 440.0 / SAMPLE_RATE as f32).sin() * 0.5);
+            pcm.push(f32_to_i16(
+                ((n as f32 + i as f32) * 440.0 / SAMPLE_RATE as f32).sin() * 0.5,
+            ));
         }
         slices.push(SampleSlice::new(offset, SAMPLE_FRAMES));
     }
     SoundBank {
         pcm: Arc::from(pcm.into_boxed_slice()),
-        channels: 1,
         key_lut: [None; KEY_COUNT],
         fallback_pool: slices,
         pack_gain: 1.0,
@@ -170,15 +171,28 @@ fn main() {
         t2.elapsed().as_nanos() as f64 / RENDER_ITERS as f64
     );
 
+    let mut stereo_out = vec![0f32; BUFFER_SIZE * 2];
     let t3 = Instant::now();
     for i in 0..RENDER_ITERS {
         if i % 100 == 0 {
             new_mixer.trigger_slice(bank.fallback_pool[(i as usize) % bank.fallback_pool.len()]);
         }
-        new_mixer.render(black_box(&mut output), black_box(&bank));
+        new_mixer.render(black_box(&mut output), 1, black_box(&bank));
     }
     println!(
-        "NEW 8v render: {:.1} ns",
+        "NEW 8v mono i16->f32 render:   {:.1} ns",
         t3.elapsed().as_nanos() as f64 / RENDER_ITERS as f64
+    );
+
+    let t4 = Instant::now();
+    for i in 0..RENDER_ITERS {
+        if i % 100 == 0 {
+            new_mixer.trigger_slice(bank.fallback_pool[(i as usize) % bank.fallback_pool.len()]);
+        }
+        new_mixer.render(black_box(&mut stereo_out), 2, black_box(&bank));
+    }
+    println!(
+        "NEW 8v stereo i16->f32 render: {:.1} ns",
+        t4.elapsed().as_nanos() as f64 / RENDER_ITERS as f64
     );
 }

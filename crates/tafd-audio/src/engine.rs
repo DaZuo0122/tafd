@@ -73,6 +73,7 @@ impl AudioEngine {
         let cmd_queue = Arc::new(ArrayQueue::new(16));
         let retire_queue = Arc::new(ArrayQueue::new(16));
 
+        let out_channels = format.channels as usize;
         let build_cb = |bank: Arc<SoundBank>,
                         cmd_q: Arc<ArrayQueue<AudioCommand>>,
                         ret_q: Arc<ArrayQueue<Arc<SoundBank>>>| {
@@ -136,7 +137,7 @@ impl AudioEngine {
                     }
                 }
 
-                mixer.render(data, &active_bank);
+                mixer.render(data, out_channels, &active_bank);
             }
         };
 

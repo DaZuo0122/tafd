@@ -1,4 +1,4 @@
-use crate::loader::{convert_channels, resample_linear};
+use crate::loader::{mix_to_mono_i16, resample_mono_i16};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::fs::File;
@@ -21,8 +21,10 @@ struct KlickyConfig {
     defines: HashMap<String, Option<[f64; 2]>>,
 }
 
-/// Load a Klicky / KeyEcho single-file slice sound pack (`config.json` + `sound.ogg` / `sound.wav`).
-pub fn load(entry: &PackEntry, target_rate: u32, target_channels: u16) -> Result<SoundBank> {
+/// Load a Klicky / KeyEcho single-file slice pack (`config.json` + `sound.ogg` / `sound.wav`).
+/// Decodes straight to mono `i16` and compacts ONLY the defined key slices, stripping all
+/// inter-key silence to minimize steady-state and peak memory usage.
+pub fn load(entry: &PackEntry, target_rate: u32) -> Result<SoundBank> {
     let dir = &entry.path;
     let cfg_path = dir.join("config.json");
     let cfg_text = std::fs::read_to_string(&cfg_path).map_err(|e| TafdError::SoundPackLoad {
@@ -36,49 +38,60 @@ pub fn load(entry: &PackEntry, target_rate: u32, target_channels: u16) -> Result
         })?;
 
     let sound_path = resolve_sound_file(dir, cfg.sound.as_deref())?;
-    let (decoded, src_rate, src_ch) = decode_audio_file(&sound_path)?;
-
-    let dst_ch = (target_channels as usize).max(1);
-    let ch_matched = convert_channels(&decoded, src_ch, dst_ch);
-    let final_rate = if target_rate > 0 {
-        target_rate
-    } else {
-        src_rate
-    };
-    let pcm = if src_rate > 0 && src_rate != final_rate {
-        resample_linear(&ch_matched, dst_ch, src_rate, final_rate)
-    } else {
-        ch_matched
-    };
-
-    let total_frames = pcm.len() / dst_ch;
-    if total_frames == 0 {
+    let (raw_mono, src_rate) = decode_audio_to_mono_i16(&sound_path)?;
+    let total_src_frames = raw_mono.len();
+    if total_src_frames == 0 {
         return Err(TafdError::SoundPackLoad {
             path: sound_path,
             reason: "decoded audio contains zero frames".into(),
         });
     }
 
-    // Build slice table keyed by normalized define name so key_overrides can alias cleanly.
+    let final_rate = if target_rate > 0 {
+        target_rate
+    } else {
+        src_rate
+    };
+
+    // Sort define entries for deterministic compact packing and deduplicate identical ranges.
+    let mut entries: Vec<(&String, [f64; 2])> = cfg
+        .defines
+        .iter()
+        .filter_map(|(name, range)| range.map(|r| (name, r)))
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+
+    let mut compacted: Vec<i16> = Vec::new();
+    let mut range_cache: HashMap<(usize, usize), SampleSlice> = HashMap::new();
     let mut named_slices: HashMap<String, SampleSlice> = HashMap::new();
     let mut key_lut = [None; KEY_COUNT];
     let mut letter_fallback: Vec<SampleSlice> = Vec::new();
     let mut any_fallback: Vec<SampleSlice> = Vec::new();
 
-    for (raw_name, maybe_range) in &cfg.defines {
-        let Some([start_ms, duration_ms]) = maybe_range else {
-            continue;
-        };
-        if *duration_ms <= 0.0 || *start_ms < 0.0 {
+    for (raw_name, [start_ms, duration_ms]) in entries {
+        if duration_ms <= 0.0 || start_ms < 0.0 {
             continue;
         }
-        let start_frame = ((start_ms / 1000.0) * final_rate as f64).round() as usize;
-        let len_frames = ((duration_ms / 1000.0) * final_rate as f64).round() as usize;
-        if start_frame >= total_frames || len_frames == 0 {
+        let start_src = ((start_ms / 1000.0) * src_rate as f64).round() as usize;
+        let len_src = ((duration_ms / 1000.0) * src_rate as f64).round() as usize;
+        if start_src >= total_src_frames || len_src == 0 {
             continue;
         }
-        let clamped_len = len_frames.min(total_frames - start_frame);
-        let slice = SampleSlice::new(start_frame, clamped_len);
+        let clamped_len = len_src.min(total_src_frames - start_src);
+
+        let slice = *range_cache.entry((start_src, clamped_len)).or_insert_with(|| {
+            let src_chunk = &raw_mono[start_src..start_src + clamped_len];
+            let offset = compacted.len();
+            if src_rate != final_rate {
+                let resampled = resample_mono_i16(src_chunk, src_rate, final_rate);
+                let len = resampled.len();
+                compacted.extend_from_slice(&resampled);
+                SampleSlice::new(offset, len)
+            } else {
+                compacted.extend_from_slice(src_chunk);
+                SampleSlice::new(offset, clamped_len)
+            }
+        });
 
         named_slices.insert(raw_name.to_ascii_lowercase(), slice);
         any_fallback.push(slice);
@@ -91,7 +104,9 @@ pub fn load(entry: &PackEntry, target_rate: u32, target_channels: u16) -> Result
         }
     }
 
-    // Apply user key_overrides (mapping a Key name to another define key in config.json)
+    // Drop the full uncompacted recording before finalizing the bank.
+    drop(raw_mono);
+
     for (key_name, target_define) in &entry.key_overrides {
         let Some(key) = Key::from_name(key_name) else {
             log::warn!("Unknown key name '{}' in key_overrides", key_name);
@@ -116,16 +131,23 @@ pub fn load(entry: &PackEntry, target_rate: u32, target_channels: u16) -> Result
         any_fallback
     };
 
-    if fallback_pool.is_empty() {
+    if fallback_pool.is_empty() || compacted.is_empty() {
         return Err(TafdError::SoundPackLoad {
             path: cfg_path,
             reason: "no valid key slices found in config.json".into(),
         });
     }
 
+    log::debug!(
+        "Compacted klicky pack '{}': {:.2} MB mono i16 ({} frames @ {} Hz)",
+        dir.display(),
+        (compacted.len() * std::mem::size_of::<i16>()) as f64 / 1_048_576.0,
+        compacted.len(),
+        final_rate
+    );
+
     Ok(SoundBank {
-        pcm: Arc::from(pcm.into_boxed_slice()),
-        channels: dst_ch,
+        pcm: Arc::from(compacted.into_boxed_slice()),
         key_lut,
         fallback_pool,
         pack_gain: entry.gain.max(0.0),
@@ -151,7 +173,8 @@ fn resolve_sound_file(dir: &Path, configured: Option<&str>) -> Result<std::path:
     })
 }
 
-fn decode_audio_file(path: &Path) -> Result<(Vec<f32>, u32, usize)> {
+/// Decode directly packet-by-packet into a single mono `i16` Vec to keep peak RAM tiny.
+fn decode_audio_to_mono_i16(path: &Path) -> Result<(Vec<i16>, u32)> {
     let file = File::open(path).map_err(|e| TafdError::SoundPackLoad {
         path: path.to_path_buf(),
         reason: e.to_string(),
@@ -187,11 +210,6 @@ fn decode_audio_file(path: &Path) -> Result<(Vec<f32>, u32, usize)> {
 
     let track_id = track.id;
     let sample_rate = track.codec_params.sample_rate.unwrap_or(48_000);
-    let mut channels = track
-        .codec_params
-        .channels
-        .map(|c| c.count())
-        .unwrap_or(1);
 
     let mut decoder = symphonia::default::get_codecs()
         .make(&track.codec_params, &DecoderOptions::default())
@@ -200,7 +218,9 @@ fn decode_audio_file(path: &Path) -> Result<(Vec<f32>, u32, usize)> {
             reason: format!("decoder init failed: {e}"),
         })?;
 
-    let mut out = Vec::new();
+    let mut out_mono: Vec<i16> = Vec::new();
+    let mut sample_buf: Option<SampleBuffer<f32>> = None;
+
     loop {
         let packet = match format.next_packet() {
             Ok(p) => p,
@@ -237,13 +257,20 @@ fn decode_audio_file(path: &Path) -> Result<(Vec<f32>, u32, usize)> {
         };
 
         let spec = *decoded.spec();
-        channels = spec.channels.count().max(1);
-        let mut buf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
+        let ch = spec.channels.count().max(1);
+        let needed_cap = decoded.capacity() as u64;
+        let buf = match sample_buf.as_mut() {
+            Some(b) if b.capacity() as u64 >= needed_cap => b,
+            _ => {
+                sample_buf = Some(SampleBuffer::<f32>::new(needed_cap, spec));
+                sample_buf.as_mut().unwrap()
+            }
+        };
         buf.copy_interleaved_ref(decoded);
-        out.extend_from_slice(buf.samples());
+        out_mono.extend_from_slice(&mix_to_mono_i16(buf.samples(), ch));
     }
 
-    Ok((out, sample_rate, channels))
+    Ok((out_mono, sample_rate))
 }
 
 #[cfg(test)]
@@ -257,7 +284,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
-        // Write a 200ms 48kHz mono WAV (9600 frames)
+        // Write a 300ms 48kHz mono WAV (14400 frames) with 100ms unused silence in the middle.
         let sound_path = dir.join("sound.wav");
         let spec = hound::WavSpec {
             channels: 1,
@@ -266,8 +293,14 @@ mod tests {
             sample_format: hound::SampleFormat::Int,
         };
         let mut writer = hound::WavWriter::create(&sound_path, spec).unwrap();
-        for i in 0..9600 {
-            let val = if i < 4800 { 8000i16 } else { 16000i16 };
+        for i in 0..14400 {
+            let val = if i < 2400 {
+                8000i16
+            } else if i >= 9600 {
+                16000i16
+            } else {
+                0i16
+            };
             writer.write_sample(val).unwrap();
         }
         writer.finalize().unwrap();
@@ -276,7 +309,7 @@ mod tests {
             "key_define_type": "single",
             "defines": {
                 "KeyA": [0, 50],
-                "Enter": [100, 100]
+                "Enter": [200, 100]
             }
         }"#;
         std::fs::write(dir.join("config.json"), cfg_json).unwrap();
@@ -291,7 +324,10 @@ mod tests {
             key_overrides: overrides,
         };
 
-        let bank = crate::load_sound_bank(&entry, 48_000, 1).unwrap();
+        let bank = crate::load_sound_bank(&entry, 48_000).unwrap();
+        // Compacted PCM should contain ONLY 2400 + 4800 = 7200 frames (silence stripped!)
+        assert_eq!(bank.pcm.len(), 7200);
+
         let mut rng = 1u64;
         let mut seq = 0usize;
         let mut last = usize::MAX;
@@ -299,13 +335,11 @@ mod tests {
         let s_a = bank
             .resolve(Key::KeyA, FallbackStrategy::Random, &mut rng, &mut seq, &mut last)
             .unwrap();
-        assert_eq!(s_a.offset, 0);
         assert_eq!(s_a.len, 2400);
 
         let s_enter = bank
             .resolve(Key::Enter, FallbackStrategy::Random, &mut rng, &mut seq, &mut last)
             .unwrap();
-        assert_eq!(s_enter.offset, 4800);
         assert_eq!(s_enter.len, 4800);
 
         // Space was overridden to alias Enter
@@ -341,24 +375,20 @@ mod tests {
                 gain: 1.0,
                 key_overrides: HashMap::new(),
             };
-            let bank = crate::load_sound_bank(&pack_entry, 48_000, 1)
+            let bank = crate::load_sound_bank(&pack_entry, 48_000)
                 .unwrap_or_else(|e| panic!("failed to load {}: {e}", path.display()));
             assert!(!bank.is_empty(), "empty bank for {}", path.display());
+            // Verify compaction keeps every pack well under 2.5 MB of PCM.
+            let bytes = bank.pcm.len() * std::mem::size_of::<i16>();
             assert!(
-                bank.key_lut[Key::KeyA.as_index()].is_some(),
-                "KeyA missing in {}",
-                path.display()
+                bytes < 2_500_000,
+                "expected compacted PCM < 2.5MB for {}, got {} bytes",
+                path.display(),
+                bytes
             );
-            assert!(
-                bank.key_lut[Key::Enter.as_index()].is_some(),
-                "Enter missing in {}",
-                path.display()
-            );
-            assert!(
-                bank.key_lut[Key::Space.as_index()].is_some(),
-                "Space missing in {}",
-                path.display()
-            );
+            assert!(bank.key_lut[Key::KeyA.as_index()].is_some());
+            assert!(bank.key_lut[Key::Enter.as_index()].is_some());
+            assert!(bank.key_lut[Key::Space.as_index()].is_some());
             loaded += 1;
         }
         assert_eq!(loaded, 10, "expected all 10 vendored klicky packs to load");

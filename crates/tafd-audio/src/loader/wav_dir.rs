@@ -1,11 +1,11 @@
-use crate::loader::{convert_channels, resample_linear};
+use crate::loader::{mix_to_mono_i16, resample_mono_i16};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tafd_core::{Key, PackEntry, Result, SampleSlice, SoundBank, TafdError, KEY_COUNT};
 
-/// Load all `.wav` files in `entry.path` into a single contiguous `SoundBank`.
-pub fn load(entry: &PackEntry, target_rate: u32, target_channels: u16) -> Result<SoundBank> {
+/// Load all `.wav` files in `entry.path` into a compacted mono `i16` `SoundBank`.
+pub fn load(entry: &PackEntry, target_rate: u32) -> Result<SoundBank> {
     let dir = &entry.path;
     if !dir.is_dir() {
         return Err(TafdError::SoundPackLoad {
@@ -37,15 +37,14 @@ pub fn load(entry: &PackEntry, target_rate: u32, target_channels: u16) -> Result
         });
     }
 
-    let dst_ch = (target_channels as usize).max(1);
-    let mut pcm = Vec::new();
+    let mut pcm: Vec<i16> = Vec::new();
     let mut file_slices: HashMap<String, SampleSlice> = HashMap::new();
     let mut all_slices: Vec<(String, SampleSlice)> = Vec::with_capacity(wav_files.len());
 
     for path in &wav_files {
-        let samples = decode_wav_normalized(path, target_rate, dst_ch)?;
-        let frames = samples.len() / dst_ch;
-        let offset = pcm.len() / dst_ch;
+        let samples = decode_wav_mono_i16(path, target_rate)?;
+        let offset = pcm.len();
+        let frames = samples.len();
         pcm.extend_from_slice(&samples);
 
         let slice = SampleSlice::new(offset, frames);
@@ -78,8 +77,6 @@ pub fn load(entry: &PackEntry, target_rate: u32, target_channels: u16) -> Result
         }
     }
 
-    // Files referenced exclusively by key_overrides (e.g. return_bell.wav) stay out of fallback_pool
-    // unless excluding them would leave fallback_pool empty.
     let mut fallback_pool: Vec<SampleSlice> = all_slices
         .iter()
         .filter(|(name, _)| !override_files.contains(name))
@@ -92,14 +89,13 @@ pub fn load(entry: &PackEntry, target_rate: u32, target_channels: u16) -> Result
 
     Ok(SoundBank {
         pcm: Arc::from(pcm.into_boxed_slice()),
-        channels: dst_ch,
         key_lut,
         fallback_pool,
         pack_gain: entry.gain.max(0.0),
     })
 }
 
-fn decode_wav_normalized(path: &Path, target_rate: u32, target_channels: usize) -> Result<Vec<f32>> {
+fn decode_wav_mono_i16(path: &Path, target_rate: u32) -> Result<Vec<i16>> {
     let mut reader = hound::WavReader::open(path).map_err(|e| TafdError::SoundPackLoad {
         path: path.to_path_buf(),
         reason: e.to_string(),
@@ -131,11 +127,11 @@ fn decode_wav_normalized(path: &Path, target_rate: u32, target_channels: usize) 
         reason: e.to_string(),
     })?;
 
-    let ch_matched = convert_channels(&raw, src_ch, target_channels);
+    let mono = mix_to_mono_i16(&raw, src_ch);
     let resampled = if target_rate > 0 && src_rate > 0 && src_rate != target_rate {
-        resample_linear(&ch_matched, target_channels, src_rate, target_rate)
+        resample_mono_i16(&mono, src_rate, target_rate)
     } else {
-        ch_matched
+        mono
     };
 
     Ok(resampled)
@@ -158,13 +154,13 @@ mod tests {
             sample_format: hound::SampleFormat::Int,
         };
         let mut writer = hound::WavWriter::create(&path, spec).unwrap();
-        writer.write_sample(16384i16).unwrap(); // 0.5 full-scale
-        writer.write_sample(-16384i16).unwrap(); // -0.5 full-scale
+        writer.write_sample(16384i16).unwrap();
+        writer.write_sample(-16384i16).unwrap();
         writer.finalize().unwrap();
 
-        let samples = decode_wav_normalized(&path, 48000, 1).unwrap();
-        assert!((samples[0] - 0.5).abs() < 1e-3, "got {}", samples[0]);
-        assert!((samples[1] + 0.5).abs() < 1e-3, "got {}", samples[1]);
+        let samples = decode_wav_mono_i16(&path, 48000).unwrap();
+        assert!((samples[0] as f32 / 32767.0 - 0.5).abs() < 1e-3);
+        assert!((samples[1] as f32 / 32767.0 + 0.5).abs() < 1e-3);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

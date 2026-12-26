@@ -319,7 +319,7 @@ fn resolve_initial_bank(config: &Config, cli: &Cli, fmt: StreamFormat) -> Result
             gain: 1.0,
             key_overrides: Default::default(),
         };
-        return load_sound_bank(&entry, fmt.sample_rate, fmt.channels);
+        return load_sound_bank(&entry, fmt.sample_rate);
     }
 
     if config.sound.is_muted() {
@@ -333,7 +333,7 @@ fn resolve_initial_bank(config: &Config, cli: &Cli, fmt: StreamFormat) -> Result
             config.sound.active,
             entry.path.display()
         );
-        return load_sound_bank(entry, fmt.sample_rate, fmt.channels);
+        return load_sound_bank(entry, fmt.sample_rate);
     }
 
     if !config.sound.active.is_empty() {
@@ -351,7 +351,7 @@ fn resolve_initial_bank(config: &Config, cli: &Cli, fmt: StreamFormat) -> Result
 
     if let Some(dir) = bundled {
         info!("Using bundled sound pack: {}", dir.display());
-        return load_wav_dir_default(&dir, fmt.sample_rate, fmt.channels);
+        return load_wav_dir_default(&dir, fmt.sample_rate);
     }
 
     log::warn!("No active sound pack configured and no bundled assets found; starting muted");

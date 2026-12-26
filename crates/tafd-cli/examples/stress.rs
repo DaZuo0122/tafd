@@ -87,7 +87,7 @@ fn main() {
         .expect("Failed to resolve audio format");
     println!("Loading samples from: {}", pack_dir.display());
     let bank = Arc::new(
-        tafd_audio::load_wav_dir_default(&pack_dir, fmt.sample_rate, fmt.channels)
+        tafd_audio::load_wav_dir_default(&pack_dir, fmt.sample_rate)
             .expect("Failed to load samples"),
     );
 

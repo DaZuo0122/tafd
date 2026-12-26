@@ -2,8 +2,8 @@ use crate::config::FallbackStrategy;
 use crate::key::{Key, KEY_COUNT};
 use std::sync::Arc;
 
-/// A zero-copy slice into a `SoundBank`'s contiguous interleaved PCM buffer.
-/// `offset` and `len` are measured in **frames** (each frame has `channels` f32 samples).
+/// A zero-copy slice into a `SoundBank`'s contiguous mono `i16` PCM buffer.
+/// `offset` and `len` are measured in mono frames.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SampleSlice {
     pub offset: usize,
@@ -20,13 +20,17 @@ impl SampleSlice {
     }
 }
 
-/// Preloaded, contiguous PCM sound bank shared lock-free with the real-time audio callback.
+/// Convert a normalized `f32` sample in `[-1.0, 1.0]` to `i16`.
+#[inline]
+pub fn f32_to_i16(s: f32) -> i16 {
+    (s.clamp(-1.0, 1.0) * 32767.0).round() as i16
+}
+
+/// Preloaded, compacted mono `i16` PCM sound bank shared lock-free with the real-time audio callback.
 #[derive(Debug, Clone)]
 pub struct SoundBank {
-    /// Contiguous interleaved f32 PCM samples for the entire pack.
-    pub pcm: Arc<[f32]>,
-    /// Number of channels per frame (1 = mono, 2 = stereo).
-    pub channels: usize,
+    /// Contiguous compacted mono `i16` PCM samples for active slices only.
+    pub pcm: Arc<[i16]>,
     /// Per-key slice lookup table indexed by `Key::as_index()`.
     pub key_lut: [Option<SampleSlice>; KEY_COUNT],
     /// Pool of slices used when a key has no dedicated mapping in `key_lut`.
@@ -39,8 +43,7 @@ impl SoundBank {
     /// An empty/muted sound bank that plays silence.
     pub fn empty() -> Self {
         Self {
-            pcm: Arc::from([] as [f32; 0]),
-            channels: 1,
+            pcm: Arc::from([] as [i16; 0]),
             key_lut: [None; KEY_COUNT],
             fallback_pool: Vec::new(),
             pack_gain: 1.0,
