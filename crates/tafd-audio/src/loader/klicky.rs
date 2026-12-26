@@ -322,4 +322,45 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn loads_all_vendored_klicky_ogg_packs() {
+        let packs_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/packs");
+        if !packs_dir.is_dir() {
+            return;
+        }
+        let mut loaded = 0usize;
+        for entry in std::fs::read_dir(&packs_dir).unwrap().flatten() {
+            let path = entry.path();
+            if !path.is_dir() || !path.join("config.json").is_file() {
+                continue;
+            }
+            let pack_entry = PackEntry {
+                path: path.clone(),
+                format: PackFormat::Auto,
+                gain: 1.0,
+                key_overrides: HashMap::new(),
+            };
+            let bank = crate::load_sound_bank(&pack_entry, 48_000, 1)
+                .unwrap_or_else(|e| panic!("failed to load {}: {e}", path.display()));
+            assert!(!bank.is_empty(), "empty bank for {}", path.display());
+            assert!(
+                bank.key_lut[Key::KeyA.as_index()].is_some(),
+                "KeyA missing in {}",
+                path.display()
+            );
+            assert!(
+                bank.key_lut[Key::Enter.as_index()].is_some(),
+                "Enter missing in {}",
+                path.display()
+            );
+            assert!(
+                bank.key_lut[Key::Space.as_index()].is_some(),
+                "Space missing in {}",
+                path.display()
+            );
+            loaded += 1;
+        }
+        assert_eq!(loaded, 10, "expected all 10 vendored klicky packs to load");
+    }
 }
