@@ -18,6 +18,9 @@ pub enum TafdError {
     #[error("Input initialization failed: {0}")]
     InputInit(String),
 
+    #[error("Focus monitor initialization failed: {0}")]
+    FocusInit(String),
+
     #[error("Permission denied accessing input devices. {0}")]
     InputPermission(String),
 
