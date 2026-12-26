@@ -7,4 +7,4 @@ pub mod macos;
 #[cfg(target_os = "linux")]
 pub mod linux;
 
-pub use backend::InputBackend;
+pub use backend::{create, update_config, InputBackend};

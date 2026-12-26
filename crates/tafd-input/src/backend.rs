@@ -7,6 +7,16 @@ pub trait InputBackend: Send {
     fn run(&self, shutdown: &AtomicBool) -> Result<()>;
 }
 
+/// Update live input configuration across platforms.
+pub fn update_config(config: &InputConfig) {
+    #[cfg(windows)]
+    win32::update_input_config(config);
+    #[cfg(target_os = "linux")]
+    linux::update_input_config(config);
+    #[cfg(target_os = "macos")]
+    macos::update_input_config(config);
+}
+
 /// Create the appropriate platform input backend.
 pub fn create(config: &InputConfig) -> Result<Box<dyn InputBackend>> {
     #[cfg(windows)]
@@ -23,7 +33,7 @@ pub fn create(config: &InputConfig) -> Result<Box<dyn InputBackend>> {
     }
     #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
-        Err(TafdError::InputInit("Unsupported platform".into()))
+        Err(tafd_core::TafdError::InputInit("Unsupported platform".into()))
     }
 }
 
