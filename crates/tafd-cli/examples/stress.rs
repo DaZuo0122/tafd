@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
+use tafd_core::{Key, KeyEvent};
 
 #[derive(Parser, Debug)]
 #[command(name = "stress")]
@@ -36,6 +37,17 @@ struct Stats {
     dropped: AtomicU64,
     peak_queue_len: AtomicU64,
 }
+
+const TEST_KEYS: [Key; 8] = [
+    Key::KeyA,
+    Key::KeyS,
+    Key::KeyD,
+    Key::KeyF,
+    Key::KeyJ,
+    Key::KeyK,
+    Key::KeyL,
+    Key::Space,
+];
 
 fn main() {
     let args = Args::parse();
@@ -71,14 +83,21 @@ fn main() {
         .cloned()
         .expect("Failed to locate asset directory");
 
+    let fmt = tafd_audio::AudioEngine::resolve_format(&config.audio)
+        .expect("Failed to resolve audio format");
     println!("Loading samples from: {}", pack_dir.display());
-    let samples =
-        tafd_audio::load_samples(Some(&pack_dir), config.sound_pack.default_variation_count)
-            .expect("Failed to load samples");
-    println!("Loaded {} samples", samples.len());
+    let bank = Arc::new(
+        tafd_audio::load_wav_dir_default(&pack_dir, fmt.sample_rate, fmt.channels)
+            .expect("Failed to load samples"),
+    );
 
-    let audio = tafd_audio::AudioEngine::new(&config.audio, samples)
-        .expect("Failed to start audio engine");
+    let audio = tafd_audio::AudioEngine::new(
+        &config.audio,
+        &config.sound,
+        config.input.play_on_release,
+        bank,
+    )
+    .expect("Failed to start audio engine");
     println!("Audio engine started");
 
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -89,7 +108,6 @@ fn main() {
     });
     let start = Instant::now();
 
-    // Spawn stress threads
     let mut handles = Vec::new();
     for thread_id in 0..args.threads {
         let shutdown = shutdown.clone();
@@ -124,9 +142,8 @@ fn main() {
                     last_ramp = Instant::now();
                 }
 
-                let keycode =
-                    ((start.elapsed().as_millis() as usize + thread_id) % 8) as u32;
-                match tafd_core::INPUT_QUEUE.push(keycode) {
+                let key = TEST_KEYS[(start.elapsed().as_millis() as usize + thread_id) % TEST_KEYS.len()];
+                match tafd_core::INPUT_QUEUE.push(KeyEvent::press(key)) {
                     Ok(_) => {
                         stats.enqueued.fetch_add(1, Ordering::Relaxed);
                     }
@@ -146,7 +163,6 @@ fn main() {
         handles.push(handle);
     }
 
-    // Monitor thread
     let monitor = {
         let shutdown = shutdown.clone();
         let stats = stats.clone();
@@ -172,15 +188,10 @@ fn main() {
                     "  t={:5.1}s | enq={:10} (+{:6}) | drop={:8} (+{:4}) | peak_q={:2} | cur_q={:2}",
                     elapsed, enqueued, delta_enq, dropped, delta_drop, peak, current_queue
                 );
-
-                if dropped > 0 && !args.burst {
-                    println!("  WARNING: Events are being dropped. Queue limit reached.");
-                }
             }
         })
     };
 
-    // Run for requested duration
     thread::sleep(Duration::from_secs(args.duration));
     shutdown.store(true, Ordering::Relaxed);
 

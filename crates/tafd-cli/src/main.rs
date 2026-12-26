@@ -1,16 +1,18 @@
 use clap::Parser;
 use directories::ProjectDirs;
 use log::info;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
-use tafd_audio::{load_samples, AudioEngine};
+use std::sync::{Arc, RwLock};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime};
+use tafd_audio::{load_sound_bank, load_wav_dir_default, AudioEngine, StreamFormat};
 use tafd_core::{
-    build_key_lut, merge_config, AudioConfig, Config, InputConfig, Result, SoundPackConfig,
-    TafdError,
+    default_config_toml, Config, FocusMode, FocusRule, PackEntry, PackFormat, Result, SoundBank,
+    TafdError, FOCUSED, MAX_VOICES,
 };
-use tafd_input::backend::create as create_input_backend;
+use tafd_focus::create as create_focus_backend;
+use tafd_input::create as create_input_backend;
 
 #[derive(Parser, Debug)]
 #[command(name = "tafd")]
@@ -20,7 +22,11 @@ struct Cli {
     #[arg(short, long, value_name = "FILE")]
     config: Option<PathBuf>,
 
-    /// Sound pack directory
+    /// Active pack name defined under [sound.packs.<NAME>] (or "none" to mute)
+    #[arg(short, long, value_name = "NAME")]
+    pack: Option<String>,
+
+    /// Direct path to a sound pack directory (WAV directory or Klicky pack)
     #[arg(long, value_name = "DIR")]
     sound_pack: Option<PathBuf>,
 
@@ -28,7 +34,7 @@ struct Cli {
     #[arg(long, value_name = "NAME")]
     device: Option<String>,
 
-    /// Volume multiplier (1.0 = 100 %, 2.0 = 200 %, 3.5 = 350 %, …)
+    /// Master volume multiplier (1.0 = 100%)
     #[arg(long, value_name = "MULTIPLIER")]
     #[arg(alias = "volume")]
     gain: Option<f32>,
@@ -36,6 +42,10 @@ struct Cli {
     /// Disable repeat suppression
     #[arg(long)]
     no_repeat_suppress: bool,
+
+    /// Disable config.toml hot-reload watching
+    #[arg(long)]
+    no_watch: bool,
 
     /// Enable verbose logging
     #[arg(short, long)]
@@ -45,6 +55,7 @@ struct Cli {
 fn main() {
     if let Err(e) = run() {
         log::error!("Fatal error: {e}");
+        eprintln!("Fatal error: {e}");
         std::process::exit(1);
     }
 }
@@ -52,7 +63,6 @@ fn main() {
 fn run() -> Result<()> {
     let cli = Cli::parse();
 
-    // Initialize logging
     let mut builder = env_logger::Builder::from_default_env();
     if cli.verbose {
         builder.filter_level(log::LevelFilter::Debug);
@@ -61,73 +71,45 @@ fn run() -> Result<()> {
     }
     builder.init();
 
-    eprintln!("TAFD starting up...");
     info!("TAFD starting up");
 
-    // Load and merge configuration
-    let config = load_config(&cli)?;
-    info!("Configuration loaded");
+    let config_path = resolve_config_path(&cli)?;
+    let mut config = load_and_apply_cli(&config_path, &cli)?;
+    let mut last_mtime = file_mtime(&config_path);
 
-    // Ensure config directory exists and write default if missing
-    if let Some(dirs) = ProjectDirs::from("", "tafd", "tafd") {
-        let config_dir = dirs.config_dir();
-        std::fs::create_dir_all(config_dir)?;
-        let config_path = config_dir.join("config.toml");
-        if !config_path.exists() {
-            let default_toml = default_config_toml();
-            std::fs::write(&config_path, default_toml)?;
-            info!("Wrote default config to {}", config_path.display());
-        }
-    }
+    // Resolve output stream format once so sound banks convert directly to device format.
+    let stream_fmt = AudioEngine::resolve_format(&config.audio)?;
+    info!(
+        "Negotiated audio format: {} Hz, {} ch",
+        stream_fmt.sample_rate, stream_fmt.channels
+    );
 
-    // Resolve sound pack directory: config -> executable_dir/assets/sounds
-    let pack_dir = config
-        .sound_pack
-        .pack_dir
-        .clone()
-        .or_else(|| {
-            std::env::current_exe()
-                .ok()?
-                .parent()?
-                .join("assets/sounds")
-                .canonicalize()
-                .ok()
-        })
-        .ok_or_else(|| TafdError::SoundPackLoad {
-            path: PathBuf::from("assets/sounds"),
-            reason: "Default asset directory not found".into(),
-        })?;
-    info!("Using sound pack: {}", pack_dir.display());
-
-    let samples = load_samples(
-        Some(&pack_dir),
-        config.sound_pack.default_variation_count,
+    let initial_bank = Arc::new(resolve_initial_bank(&config, &cli, stream_fmt)?);
+    let audio = AudioEngine::new(
+        &config.audio,
+        &config.sound,
+        config.input.play_on_release,
+        initial_bank,
     )?;
-    info!("Loaded {} samples", samples.len());
-
-    // Build key LUT (currently not passed to audio engine, but available for future use)
-    let _lut = build_key_lut(&config.sound_pack, config.input.unknown_key_mapping);
-
-    // Initialize audio engine
-    let audio = AudioEngine::new(&config.audio, samples)?;
     info!("Audio engine started");
 
-    // Initialize input backend
-    let input_backend = create_input_backend(&config.input)?;
-    info!("Input backend created");
-
-    // Setup shutdown signal
+    // Setup shared shutdown signal
     let shutdown = Arc::new(AtomicBool::new(false));
-    let shutdown_input = shutdown.clone();
-    let shutdown_main = shutdown.clone();
-
+    let shutdown_ctrlc = shutdown.clone();
     ctrlc::set_handler(move || {
         info!("Shutdown signal received");
-        shutdown_main.store(true, Ordering::Relaxed);
+        shutdown_ctrlc.store(true, Ordering::Relaxed);
     })
     .map_err(|e| TafdError::Io(std::io::Error::new(std::io::ErrorKind::Other, e)))?;
 
-    // Spawn input thread
+    // Start focus monitor thread (no thread overhead when mode == "all")
+    let shared_rule = Arc::new(RwLock::new(FocusRule::from_config(&config.focus)));
+    let mut focus_handle: Option<JoinHandle<()>> =
+        maybe_spawn_focus_thread(config.focus.mode, shared_rule.clone(), shutdown.clone())?;
+
+    // Start input thread
+    let input_backend = create_input_backend(&config.input)?;
+    let shutdown_input = shutdown.clone();
     let input_handle = std::thread::spawn(move || {
         if let Err(e) = input_backend.run(&shutdown_input) {
             log::error!("Input thread error: {e}");
@@ -136,22 +118,64 @@ fn run() -> Result<()> {
 
     info!("TAFD running. Press Ctrl+C to exit.");
 
-    // Main loop: watchdog
+    let mut unfocused_since: Option<Instant> = None;
+
     while !shutdown.load(Ordering::Relaxed) {
         if audio.is_shutdown() {
             log::error!("Audio stream shut down unexpectedly");
             shutdown.store(true, Ordering::Relaxed);
             break;
         }
-        std::thread::sleep(Duration::from_millis(250));
+
+        // Free any retired sound banks off the real-time audio thread.
+        audio.drain_retired();
+
+        // Idle auto-pause when focus leaves target windows.
+        let idle_ms = config.focus.idle_pause_ms;
+        if FOCUSED.load(Ordering::Relaxed) {
+            unfocused_since = None;
+            if audio.is_paused() {
+                audio.resume();
+            }
+        } else if idle_ms > 0 {
+            let since = unfocused_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= Duration::from_millis(idle_ms) && !audio.is_paused() {
+                audio.pause();
+            }
+        }
+
+        // Lightweight mtime-based config hot-reload.
+        if config.runtime.watch_config && !cli.no_watch {
+            let current_mtime = file_mtime(&config_path);
+            if current_mtime != last_mtime {
+                last_mtime = current_mtime;
+                reload_config(
+                    &config_path,
+                    &cli,
+                    &mut config,
+                    &audio,
+                    &shared_rule,
+                    &mut focus_handle,
+                    &shutdown,
+                );
+            }
+        }
+
+        std::thread::sleep(Duration::from_millis(100));
     }
 
-    // Wait for input thread to finish
+    // Graceful shutdown
     shutdown.store(true, Ordering::Relaxed);
+    tafd_focus::wake_focus_thread();
     #[cfg(windows)]
     tafd_input::win32::wake_input_thread();
-    let join_result = input_handle.join();
-    if join_result.is_err() {
+
+    if let Some(h) = focus_handle {
+        if h.join().is_err() {
+            log::warn!("Focus thread panicked or failed to join");
+        }
+    }
+    if input_handle.join().is_err() {
         log::warn!("Input thread panicked or failed to join");
     }
 
@@ -159,89 +183,181 @@ fn run() -> Result<()> {
     Ok(())
 }
 
-fn load_config(cli: &Cli) -> Result<Config> {
-    let mut config = Config::default();
+fn maybe_spawn_focus_thread(
+    mode: FocusMode,
+    rule: Arc<RwLock<FocusRule>>,
+    shutdown: Arc<AtomicBool>,
+) -> Result<Option<JoinHandle<()>>> {
+    if mode == FocusMode::All {
+        FOCUSED.store(true, Ordering::Relaxed);
+        return Ok(None);
+    }
 
-    // 1. Load from file if present
-    let file_config = if let Some(ref path) = cli.config {
-        load_config_file(path).ok()
-    } else if let Some(dirs) = ProjectDirs::from("", "tafd", "tafd") {
-        let path = dirs.config_dir().join("config.toml");
-        if path.exists() {
-            match load_config_file(&path) {
-                Ok(cfg) => Some(cfg),
-                Err(e) => {
-                    log::warn!("Failed to load config file {}: {e}. Using defaults.", path.display());
-                    None
-                }
-            }
-        } else {
-            None
+    let backend = create_focus_backend(mode)?;
+    let handle = std::thread::spawn(move || {
+        if let Err(e) = backend.run(rule, &shutdown) {
+            log::error!("Focus monitor thread error: {e}");
+            FOCUSED.store(true, Ordering::Relaxed);
         }
-    } else {
-        None
+    });
+    Ok(Some(handle))
+}
+
+fn reload_config(
+    config_path: &Path,
+    cli: &Cli,
+    current: &mut Config,
+    audio: &AudioEngine,
+    shared_rule: &Arc<RwLock<FocusRule>>,
+    focus_handle: &mut Option<JoinHandle<()>>,
+    shutdown: &Arc<AtomicBool>,
+) {
+    let next = match load_and_apply_cli(config_path, cli) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            log::warn!("Config reload ignored (parse error): {e}");
+            return;
+        }
     };
 
-    if let Some(file_cfg) = file_config {
-        config = merge_config(config, file_cfg);
+    // 1. Live input flags
+    if next.input != current.input {
+        tafd_input::update_config(&next.input);
+        info!("Reloaded [input] settings");
     }
 
-    // 2. Apply CLI overrides
-    let cli_config = config_from_cli(cli);
-    config = merge_config(config, cli_config);
+    // 2. Live focus rules
+    if next.focus != current.focus {
+        if let Ok(mut guard) = shared_rule.write() {
+            *guard = FocusRule::from_config(&next.focus);
+        }
+        if next.focus.mode == FocusMode::All {
+            FOCUSED.store(true, Ordering::Relaxed);
+            audio.resume();
+        } else if focus_handle.is_none() {
+            match maybe_spawn_focus_thread(next.focus.mode, shared_rule.clone(), shutdown.clone()) {
+                Ok(h) => *focus_handle = h,
+                Err(e) => log::warn!("Failed to start focus monitor on reload: {e}"),
+            }
+        }
+        tafd_focus::notify_rule_updated();
+        info!("Reloaded [focus] rules (mode={:?})", next.focus.mode);
+    }
 
-    // Clamp voice count
-    config.audio.voice_count = config.audio.voice_count.clamp(1, tafd_core::MAX_VOICES);
+    // 3. Live sound bank swap if active pack or its entry changed
+    let pack_changed =
+        next.sound.active != current.sound.active || next.sound.active_pack() != current.sound.active_pack();
+    if pack_changed && cli.sound_pack.is_none() {
+        match resolve_initial_bank(&next, cli, audio.format()) {
+            Ok(bank) => {
+                audio.swap_sound_bank(Arc::new(bank));
+                info!("Hot-swapped active sound pack -> '{}'", next.sound.active);
+            }
+            Err(e) => {
+                log::warn!("Failed to load sound pack '{}' on reload: {e}", next.sound.active);
+            }
+        }
+    }
+
+    // 4. Live mix parameters
+    audio.update_mix(&next.audio, &next.sound, next.input.play_on_release);
+
+    *current = next;
+}
+
+fn resolve_config_path(cli: &Cli) -> Result<PathBuf> {
+    if let Some(ref path) = cli.config {
+        return Ok(path.clone());
+    }
+    let dirs = ProjectDirs::from("", "tafd", "tafd")
+        .ok_or_else(|| TafdError::Config("Could not determine platform config directory".into()))?;
+    let config_dir = dirs.config_dir();
+    std::fs::create_dir_all(config_dir)?;
+    let config_path = config_dir.join("config.toml");
+    if !config_path.exists() {
+        std::fs::write(&config_path, default_config_toml())?;
+        info!("Wrote default config to {}", config_path.display());
+    }
+    Ok(config_path)
+}
+
+fn load_and_apply_cli(config_path: &Path, cli: &Cli) -> Result<Config> {
+    let mut config = if config_path.exists() {
+        let contents = std::fs::read_to_string(config_path).map_err(|e| {
+            TafdError::Config(format!("Failed to read {}: {e}", config_path.display()))
+        })?;
+        toml::from_str::<Config>(&contents).map_err(|e| {
+            TafdError::Config(format!("Failed to parse {}: {e}", config_path.display()))
+        })?
+    } else {
+        Config::default()
+    };
+
+    if let Some(ref device) = cli.device {
+        config.audio.preferred_device = Some(device.clone());
+    }
+    if let Some(gain) = cli.gain {
+        config.audio.master_gain = gain;
+    }
+    if cli.no_repeat_suppress {
+        config.input.suppress_repeat = false;
+    }
+    if let Some(ref pack_name) = cli.pack {
+        config.sound.active = pack_name.clone();
+    }
+    config.audio.voice_count = config.audio.voice_count.clamp(1, MAX_VOICES);
 
     Ok(config)
 }
 
-fn load_config_file(path: &PathBuf) -> Result<Config> {
-    let contents = std::fs::read_to_string(path)
-        .map_err(|e| TafdError::Config(format!("Failed to read {}: {e}", path.display())))?;
-    let config: Config = toml::from_str(&contents)
-        .map_err(|e| TafdError::Config(format!("Failed to parse {}: {e}", path.display())))?;
-    Ok(config)
-}
-
-fn config_from_cli(cli: &Cli) -> Config {
-    Config {
-        audio: AudioConfig {
-            preferred_device: cli.device.clone(),
-            master_gain: cli.gain.unwrap_or(tafd_core::DEFAULT_MASTER_GAIN),
-            ..AudioConfig::default()
-        },
-        input: InputConfig {
-            suppress_repeat: !cli.no_repeat_suppress,
-            ..InputConfig::default()
-        },
-        sound_pack: SoundPackConfig {
-            pack_dir: cli.sound_pack.clone(),
-            ..SoundPackConfig::default()
-        },
+fn resolve_initial_bank(config: &Config, cli: &Cli, fmt: StreamFormat) -> Result<SoundBank> {
+    if let Some(ref dir) = cli.sound_pack {
+        info!("Loading sound pack from CLI path: {}", dir.display());
+        let entry = PackEntry {
+            path: dir.clone(),
+            format: PackFormat::Auto,
+            gain: 1.0,
+            key_overrides: Default::default(),
+        };
+        return load_sound_bank(&entry, fmt.sample_rate, fmt.channels);
     }
+
+    if config.sound.is_muted() {
+        info!("Active sound pack is muted ('none')");
+        return Ok(SoundBank::empty());
+    }
+
+    if let Some(entry) = config.sound.active_pack() {
+        info!(
+            "Loading configured sound pack '{}' from {}",
+            config.sound.active,
+            entry.path.display()
+        );
+        return load_sound_bank(entry, fmt.sample_rate, fmt.channels);
+    }
+
+    if !config.sound.active.is_empty() {
+        return Err(TafdError::Config(format!(
+            "Active sound pack '{}' not found under [sound.packs]",
+            config.sound.active
+        )));
+    }
+
+    // Fallback to bundled `assets/sounds` beside executable
+    let bundled = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("assets/sounds")))
+        .filter(|p| p.is_dir());
+
+    if let Some(dir) = bundled {
+        info!("Using bundled sound pack: {}", dir.display());
+        return load_wav_dir_default(&dir, fmt.sample_rate, fmt.channels);
+    }
+
+    log::warn!("No active sound pack configured and no bundled assets found; starting muted");
+    Ok(SoundBank::empty())
 }
 
-fn default_config_toml() -> &'static str {
-    r#"[audio]
-sample_rate = 48000
-channels = 1
-buffer_size = 128
-master_gain = 1.0  # volume multiplier: 1.0 = 100 %
-voice_count = 8
-# preferred_device = "Speakers"
-
-[input]
-suppress_repeat = true
-unknown_key_mapping = 0
-
-[sound_pack]
-default_variation_count = 8
-# pack_dir = "C:/Users/Me/sounds"
-
-# Optional: per-key sound mapping
-# [sound_pack.per_key_map]
-# 0x0D = 0   # Enter -> click 0
-# 0x20 = 1   # Space -> click 1
-"#
+fn file_mtime(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).ok().and_then(|m| m.modified().ok())
 }

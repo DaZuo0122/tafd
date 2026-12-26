@@ -10,6 +10,7 @@ path = "src/main.rs"
 [dependencies]
 tafd-core = { path = "../tafd-core" }
 tafd-audio = { path = "../tafd-audio" }
+tafd-focus = { path = "../tafd-focus" }
 tafd-input = { path = "../tafd-input" }
 
 clap = { version = "4.5", features = ["derive"] }
